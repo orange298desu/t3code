@@ -60,6 +60,7 @@ import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
@@ -2104,19 +2105,25 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
   const host = yield* ProviderHost.ProviderHost;
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const { flavor, selfInvocation: self } = options;
+  const bridgePath = (yield* HostProcess.Environment).T3_RUST_BRIDGE_BIN?.trim();
+  const path = yield* Path.Path;
+  const bridgeIsFile =
+    bridgePath !== undefined &&
+    path.isAbsolute(bridgePath) &&
+    (yield* fileSystem.stat(bridgePath).pipe(
+      Effect.map((info) => info.type === "File"),
+      Effect.orElseSucceed(() => false),
+    ));
+  const mcpInvocation: SelfInvocation = bridgeIsFile
+    ? { command: bridgePath, entrypoint: undefined }
+    : self;
   const callLauncher = yield* writeAcpMcpCallLauncher(host.paths.stateDir);
+  const contextFor = (session: McpProviderSession.McpProviderSessionConfig | undefined) =>
+    acpMcpContext(session, mcpInvocation, flavor.mcpOverHttp, flavor.deferMcpTools, callLauncher);
   const readMcpContext = (threadId: ThreadId | null) =>
     threadId === null
-      ? Effect.succeed(
-          acpMcpContext(undefined, self, flavor.mcpOverHttp, flavor.deferMcpTools, callLauncher),
-        )
-      : mcpSessions
-          .read(threadId)
-          .pipe(
-            Effect.map((session) =>
-              acpMcpContext(session, self, flavor.mcpOverHttp, flavor.deferMcpTools, callLauncher),
-            ),
-          );
+      ? Effect.succeed(contextFor(undefined))
+      : mcpSessions.read(threadId).pipe(Effect.map(contextFor));
   const driver = flavor.driver;
   const continuationRequests = options.continuationRequests;
 
