@@ -13,6 +13,12 @@ const data = await NodeFSP.realpath(dataDirectory);
 const cli = NodePath.resolve(entry);
 const sessions = new Map();
 const requests = new Map();
+const imageExtensions = new Map([
+  ["image/gif", "gif"],
+  ["image/jpeg", "jpg"],
+  ["image/png", "png"],
+  ["image/webp", "webp"],
+]);
 const input = NodeReadline.createInterface({ input: process.stdin });
 const send = (message) =>
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
@@ -224,8 +230,33 @@ async function cancel(sessionId) {
 
 async function prompt(params, session) {
   if (session.turn) throw new Error("ZCode session already has an active turn");
-  if (params.prompt.some((item) => item.type !== "text"))
-    throw new Error("ZCode bridge currently accepts text only");
+  const text = [];
+  const attachments = [];
+  for (const item of params.prompt) {
+    if (item.type === "text") {
+      text.push(item.text);
+      continue;
+    }
+    const mimeType = typeof item.mimeType === "string" ? item.mimeType.toLowerCase() : "";
+    const extension = imageExtensions.get(mimeType);
+    if (item.type !== "image" || !extension) {
+      throw new Error("ZCode bridge accepts text and GIF, JPEG, PNG, or WebP images");
+    }
+    if (
+      typeof item.data !== "string" ||
+      item.data.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(item.data)
+    ) {
+      throw new Error("ZCode image requires base64 data");
+    }
+    attachments.push({
+      kind: "image",
+      filename: `attachment-${attachments.length + 1}.${extension}`,
+      mimeType,
+      dataBase64: item.data,
+      sizeBytes: Buffer.byteLength(item.data, "base64"),
+    });
+  }
   const inputId = NodeCrypto.randomUUID();
   const result = new Promise((resolveTurn, rejectTurn) => {
     const timer = setTimeout(
@@ -242,7 +273,8 @@ async function prompt(params, session) {
     .request("session/send", {
       sessionId: params.sessionId,
       inputId,
-      content: params.prompt.map(({ text }) => text).join("\n"),
+      content: text.join("\n"),
+      ...(attachments.length ? { attachments } : {}),
     })
     .catch((error) => {
       if (session.turn === turn) finishTurn(session, error);
@@ -263,7 +295,7 @@ async function handle(method, params) {
         agentCapabilities: {
           loadSession: true,
           mcpCapabilities: { http: true, sse: true },
-          promptCapabilities: { image: false, audio: false, embeddedContext: false },
+          promptCapabilities: { image: true, audio: false, embeddedContext: false },
         },
       };
     case "session/new":
