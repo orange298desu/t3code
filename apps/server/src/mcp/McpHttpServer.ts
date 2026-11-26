@@ -55,6 +55,7 @@ import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
+import * as Maki from "./toolkits/maki.ts";
 import * as McpWebhookTransport from "./McpWebhookTransport.ts";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { compactT3McpToolOutput } from "@t3tools/shared/toolOutput";
@@ -1506,6 +1507,22 @@ export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE,
     registrations,
   }).pipe(Layer.provide(layerMcpAuthMiddleware));
 
+const confirmMakiExecution = Effect.fn("McpHttpServer.confirmMakiExecution")(function* (
+  message: string,
+) {
+  const client = yield* Effect.serviceOption(McpSchema.McpServerClient);
+  if (Option.isNone(client) || !client.value.clientCapabilities.elicitation) return false;
+  return yield* McpServer.elicit({
+    message,
+    schema: Schema.Struct({ execute: Schema.Boolean }),
+  }).pipe(
+    Effect.provideService(McpSchema.McpServerClient, client.value),
+    Effect.timeout("120 seconds"),
+    Effect.map((response) => response.execute),
+    Effect.orElseSucceed(() => false),
+  );
+});
+
 /** Every tool the T3 MCP server advertises. AgentContextBudget.test.ts measures this set. */
 export const layerTools = Layer.mergeAll(
   layerPreviewToolkit,
@@ -1524,6 +1541,13 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
+  Layer.unwrap(
+    Effect.map(Maki.resolveExecutable(), (command) =>
+      command
+        ? toolkitRegistration(Maki.MakiToolkit, Maki.layer(confirmMakiExecution))
+        : Layer.empty,
+    ),
+  ),
 );
 
 const layerToolExposure = Layer.effect(
