@@ -1,7 +1,9 @@
+import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -104,6 +106,9 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
   Effect.fn("makeSqlitePersistenceLive")(function* (dbPath: string) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const nativeBinding = yield* Config.option(Config.String("T3_SQLITE_NATIVE_BIN")).pipe(
+      Effect.orDie,
+    );
     yield* fs.makeDirectory(path.dirname(dbPath), { recursive: true });
 
     return Layer.provideMerge(
@@ -113,6 +118,7 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
         readerWorker: true,
         // A slow disk then delays writes instead of freezing every client.
         writerWorker: true,
+        nativeBinding: Option.getOrUndefined(nativeBinding),
         spanAttributes: {
           "db.name": path.basename(dbPath),
           "service.name": "t3code-server",

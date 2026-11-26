@@ -663,15 +663,15 @@ const withFileClient = <A, E>(
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 
 it.effect("uses the writer when the reader cannot open the database", () =>
-  withFileClient((sql, filename) =>
+  withFileClient((sql) =>
     Effect.gen(function* () {
       yield* sql`PRAGMA journal_mode = WAL`;
       yield* sql`CREATE TABLE entries(name TEXT NOT NULL)`;
       yield* sql`INSERT INTO entries VALUES ('kept')`;
-      yield* (yield* FileSystem.FileSystem).remove(filename);
       const startedBefore = startedWorkers.length;
 
-      assert.equal(yield* sql.withTransaction(countEntries(sql)).pipe(SqliteClient.readOnly), 1);
+      const read = sql.withTransaction(countEntries(sql)).pipe(SqliteClient.readOnly);
+      assert.equal(yield* withWorkers({ failWith: "reader open failed" }, read), 1);
       assert.equal(yield* sql.withTransaction(countEntries(sql)).pipe(SqliteClient.readOnly), 1);
 
       // A read beside an open read transaction must not start a worker on the next slot.

@@ -1,3 +1,6 @@
+import * as NodeModule from "node:module";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Validate the configured native loader path before requiring it.
+import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import * as NodeWorkerThreads from "node:worker_threads";
@@ -37,6 +40,8 @@ export interface SqliteClientConfig {
   readonly readerWorker?: boolean | undefined;
   /** Runs the writer and WAL checkpoints off the event loop. Ignored for in-memory databases. */
   readonly writerWorker?: boolean | undefined;
+  /** Absolute path to a compatible opt-in Node-API addon for file connections. */
+  readonly nativeBinding?: string | undefined;
 }
 
 // SqlClient masks transaction acquisition, so readOnly carries the caller's interruption policy.
@@ -612,10 +617,230 @@ const startFailure = (error: SqlError) => {
   };
 };
 
+type NativeSqlValue = string | number | bigint | Uint8Array | null;
+
+const nativeSqlValue = (value: unknown): NativeSqlValue => {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "boolean") return value ? 1n : 0n;
+  if (typeof value === "number" || typeof value === "bigint" || typeof value === "string")
+    return value;
+  if (ArrayBuffer.isView(value))
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (NodeUtil.types.isAnyArrayBuffer(value)) return new Uint8Array(value);
+  throw new TypeError("Unsupported SQLite parameter type");
+};
+
+interface NativeRows {
+  readonly columns: ReadonlyArray<string>;
+  readonly rows: ReadonlyArray<ReadonlyArray<NativeSqlValue>>;
+}
+
+interface NativeDatabase {
+  readonly query: (
+    sql: string,
+    params: ReadonlyArray<NativeSqlValue>,
+    cached: boolean,
+    named?: ReadonlyArray<{ readonly name: string; readonly value: NativeSqlValue }> | undefined,
+    onBatch?: ((batch: NativeRows) => boolean) | undefined,
+  ) => Promise<
+    | { readonly failure: WorkerFailure }
+    | NativeRows
+    | { readonly changes: bigint; readonly lastInsertRowid: bigint }
+  >;
+  readonly close: () => Promise<void>;
+}
+
+interface NativeSqlite {
+  readonly open: (
+    filename: string,
+    readOnly: boolean,
+  ) => Promise<{ readonly database: NativeDatabase } | { readonly failure: WorkerFailure }>;
+}
+
+const loadNativeSqlite = (path: string) =>
+  Effect.try({
+    try: () => {
+      if (!NodePath.isAbsolute(path) || NodePath.extname(path) !== ".node") {
+        throw new Error("SQLite addon path must be an absolute .node path");
+      }
+      const addon: NativeSqlite = NodeModule.createRequire(import.meta.url)(path);
+      if (typeof addon.open !== "function") throw new Error("SQLite addon has no open function");
+      return addon;
+    },
+    catch: (cause) => failed(cause, "Failed to load native SQLite addon", "open"),
+  });
+
+const makeNativeConnection = Effect.fnUntraced(function* (options: {
+  readonly addon: NativeSqlite;
+  readonly filename: string;
+  readonly role: "reader" | "writer";
+  readonly readOnly: boolean;
+  readonly onReply?: () => void;
+}) {
+  const open = Effect.tryPromise({
+    try: async () => {
+      const opened = await options.addon.open(options.filename, options.readOnly);
+      if ("failure" in opened)
+        throw Object.assign(new Error(opened.failure.message), opened.failure);
+      const db = opened.database;
+      try {
+        const header = await db.query("PRAGMA journal_mode", [], false);
+        if ("failure" in header)
+          throw Object.assign(new Error(header.failure.message), header.failure);
+        if (options.role === "reader" && (!("rows" in header) || header.rows[0]?.[0] !== "wal")) {
+          throw Object.assign(new Error("Database does not use WAL"), { code: NOT_WAL });
+        }
+        return db;
+      } catch (error) {
+        await db.close();
+        throw error;
+      }
+    },
+    catch: (cause) => failed(cause, workerFailureMessages.open, "open"),
+  });
+  const scope = yield* Effect.scope;
+  const acquire = Effect.gen(function* () {
+    const db = yield* open;
+    let pending: Promise<unknown> = Promise.resolve();
+    yield* Scope.addFinalizer(
+      scope,
+      Effect.promise(async () => {
+        await pending;
+        await db.close();
+      }),
+    );
+    const request = (input: WorkerRequest) =>
+      Effect.withFiber<ReadonlyArray<any>, SqlError>((fiber) => {
+        const safeIntegers = Boolean(Context.get(fiber.context, Client.SafeIntegers));
+        const integer = (value: NativeSqlValue) => {
+          if (typeof value !== "bigint" || safeIntegers) return value;
+          const number = Number(value);
+          if (!Number.isSafeInteger(number))
+            throw new RangeError("SQLite integer exceeds JavaScript safe integer range");
+          return number;
+        };
+        const effect = Effect.tryPromise({
+          try: (signal) => {
+            // An interrupted reader can release its Effect permit before libuv finishes.
+            // Retain submission order for transaction cleanup and the next borrower.
+            const work = pending.then(async () => {
+              signal.throwIfAborted();
+              const sql =
+                options.role === "reader" && /^\s*BEGIN\b/i.test(input.sql) ? "BEGIN" : input.sql;
+              const first = input.params[0];
+              const named =
+                first !== null &&
+                (typeof first === "object" || typeof first === "function") &&
+                !isBlob(first)
+                  ? Object.entries(first).map(([name, value]) => ({
+                      name,
+                      value: nativeSqlValue(value),
+                    }))
+                  : undefined;
+              const params = (named === undefined ? input.params : input.params.slice(1)).map(
+                nativeSqlValue,
+              );
+              const rows: Array<unknown> = [];
+              let failedBatch: { readonly cause: unknown } | undefined;
+              const appendRows = (batch: NativeRows) => {
+                for (const row of batch.rows) {
+                  if (input.values) {
+                    rows.push(row.map(integer));
+                  } else {
+                    const mapped = Object.create(null);
+                    for (const [index, value] of row.entries())
+                      mapped[batch.columns[index]!] = integer(value);
+                    rows.push(mapped);
+                  }
+                }
+              };
+              const result = await db.query(
+                sql,
+                params,
+                input.cached && !hasLargeBinding(input.params),
+                named,
+                (batch) => {
+                  if (signal.aborted) return false;
+                  try {
+                    appendRows(batch);
+                    return true;
+                  } catch (cause) {
+                    failedBatch = { cause };
+                    return false;
+                  }
+                },
+              );
+              options.onReply?.();
+              if (failedBatch) throw failedBatch.cause;
+              if ("failure" in result)
+                throw Object.assign(new Error(result.failure.message), result.failure);
+              if ("rows" in result) {
+                appendRows(result);
+                return rows;
+              }
+              return input.raw
+                ? ({
+                    changes: integer(result.changes),
+                    lastInsertRowid: integer(result.lastInsertRowid),
+                  } as unknown as ReadonlyArray<unknown>)
+                : [];
+            });
+            pending = work.catch(() => {});
+            return work;
+          },
+          catch: (cause) => failed(cause, workerFailureMessages.execute, "execute"),
+        });
+        return options.role === "writer" ? Effect.uninterruptible(effect) : effect;
+      });
+    return identity<Connection>({
+      execute(sql, params, rowTransform) {
+        const effect = request({ sql, params, cached: true, values: false, raw: false });
+        return rowTransform ? Effect.map(effect, rowTransform) : effect;
+      },
+      executeRaw(sql, params) {
+        return request({ sql, params, cached: true, values: false, raw: true });
+      },
+      executeValues(sql, params) {
+        return request({ sql, params, cached: true, values: true, raw: false });
+      },
+      executeValuesUnprepared(sql, params) {
+        return request({ sql, params: params ?? [], cached: false, values: true, raw: false });
+      },
+      executeUnprepared(sql, params, rowTransform) {
+        const effect = request({
+          sql,
+          params: params ?? [],
+          cached: false,
+          values: false,
+          raw: false,
+        });
+        return rowTransform ? Effect.map(effect, rowTransform) : effect;
+      },
+      executeStream() {
+        return Stream.die(new UnsupportedNodeSqliteOperationError());
+      },
+    });
+  }).pipe(Effect.uninterruptible);
+  // Cache the connection but retry transient opens, just like the worker reader pool.
+  const cache = yield* Cache.makeWith(() => acquire, {
+    capacity: 1,
+    timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
+  });
+  return Cache.get(cache, 0);
+});
+
 // A reader that cannot start turns off the whole pool, so routing never picks a dead slot, until
 // one background retry starts it again.
-const makeReader = Effect.fnUntraced(function* (filename: string, pool: { unavailable: boolean }) {
-  const acquire = yield* makeWorkerConnection({ filename, role: "reader", readOnly: true });
+const makeReader = Effect.fnUntraced(function* (
+  filename: string,
+  pool: { unavailable: boolean },
+  addon: NativeSqlite | undefined,
+) {
+  const options = { filename, role: "reader", readOnly: true } as const;
+  const acquire =
+    addon === undefined
+      ? yield* makeWorkerConnection(options)
+      : yield* makeNativeConnection({ ...options, addon });
   const scope = yield* Effect.scope;
   const context = yield* Effect.context<never>();
 
@@ -928,15 +1153,28 @@ const make = Effect.fn("makeWithDatabase")(function* (
 
   const semaphore = yield* Semaphore.make(1);
   const writerWorker = options.writerWorker === true && isFileDatabase;
+  const addon =
+    options.nativeBinding === undefined || !isFileDatabase
+      ? undefined
+      : yield* loadNativeSqlite(options.nativeBinding);
   let checkpointAfterWrite: (() => void) | undefined;
-  const writerConnection: Effect.Effect<Connection, SqlError> = writerWorker
-    ? yield* makeWorkerConnection({
-        filename: options.filename,
-        role: "writer",
-        readOnly: options.readonly ?? false,
-        onReply: () => checkpointAfterWrite?.(),
-      })
-    : Effect.succeed(yield* makeConnection);
+  const writerConnection: Effect.Effect<Connection, SqlError> =
+    addon !== undefined
+      ? yield* makeNativeConnection({
+          addon,
+          filename: options.filename,
+          role: "writer",
+          readOnly: options.readonly ?? false,
+          onReply: () => checkpointAfterWrite?.(),
+        })
+      : writerWorker
+        ? yield* makeWorkerConnection({
+            filename: options.filename,
+            role: "writer",
+            readOnly: options.readonly ?? false,
+            onReply: () => checkpointAfterWrite?.(),
+          })
+        : Effect.succeed(yield* makeConnection);
   // Opening now fails the layer for a file that is not a database, not its first query.
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
@@ -955,7 +1193,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
     options.readerWorker && isFileDatabase
       ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () =>
           Effect.map(
-            Effect.all([makeReader(options.filename, readerPool), Semaphore.make(1)]),
+            Effect.all([makeReader(options.filename, readerPool, addon), Semaphore.make(1)]),
             ([acquire, lock]) => ({
               acquire,
               lock,
@@ -1112,7 +1350,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
   );
 
   const client = yield* Client.make({
-    driver: "node:sqlite",
+    driver: addon === undefined ? "node:sqlite" : "rust:sqlite",
     acquirer: transactionAcquirer,
     borrower,
     compiler,
